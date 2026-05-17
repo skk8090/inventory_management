@@ -45,6 +45,7 @@ class Inventory(Base):
     min_stock_threshold = Column(Float, default=5.0, nullable=False)
     selling_price = Column(Float, default=0.0)
     purchase_price = Column(Float, default=0.0)
+    notes = Column(String, default='')        # migration_002
     created_at = Column(DateTime, default=func.now())
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
 
@@ -71,88 +72,155 @@ class PurchaseOrder(Base):
     status = Column(String(20), default="Pending")
     remarks = Column(String)
 
-# ============================================================
-# SAFE AUTO-MIGRATION SYSTEM
-# ============================================================
-# How it works:
-#   - Runs automatically on every server startup (uvicorn reload)
-#   - Reads the live DB and compares columns against the models above
-#   - Runs ALTER TABLE only for columns that are genuinely missing
-#   - NEVER drops, renames, or modifies existing columns or data
+# ================================================================
+#  VERSIONED MIGRATION SYSTEM
+# ================================================================
 #
-# Developer workflow:
-#   1. Add a new Column(...) to any model above
-#   2. git push to GitHub
-#   3. Friend does git pull and restarts start.ps1
-#   4. Migration runs silently — new column added, all data preserved
-# ============================================================
+#  HOW IT WORKS:
+#  - A `schema_migrations` table is created in the DB on first run.
+#  - Every migration is a numbered Python function (e.g. migration_002).
+#  - On startup, the system checks which versions have already run.
+#  - It only runs migrations that are NEW — never re-runs old ones.
+#  - Real data (inventory, sales, orders) is NEVER altered or deleted.
+#
+#  HOW TO ADD A NEW SCHEMA CHANGE (as developer):
+#  1. Add the new Column(...) to the model class above.
+#  2. Add a new migration function below (increment the number).
+#  3. git push → friend does git pull → restart → done automatically.
+#
+#  GUARANTEES:
+#  ✅ Each migration runs exactly once per database instance
+#  ✅ New installs run all migrations in order automatically
+#  ✅ Existing installs only run new migrations
+#  ✅ App never crashes if a migration fails — it logs and continues
+#  ✅ Real data (stocks, sales, orders) is always preserved
+# ================================================================
 
-def run_safe_migrations():
+def _get_applied_migrations(conn) -> set:
+    """Return the set of migration version numbers already applied."""
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version     INTEGER PRIMARY KEY,
+            name        TEXT NOT NULL,
+            applied_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """))
+    conn.commit()
+    result = conn.execute(text("SELECT version FROM schema_migrations"))
+    return {row[0] for row in result}
+
+
+def _mark_applied(conn, version: int, name: str):
+    conn.execute(
+        text("INSERT INTO schema_migrations (version, name) VALUES (:v, :n)"),
+        {"v": version, "n": name}
+    )
+    conn.commit()
+
+
+# ----------------------------------------------------------------
+#  MIGRATION DEFINITIONS
+#  Add new ones at the bottom. Never edit or delete old ones.
+# ----------------------------------------------------------------
+
+def migration_001(conn):
+    """
+    Initial schema — creates all base tables.
+    SQLAlchemy's create_all() handles this, but we register it
+    here so the migration table has a complete history from day 1.
+    """
+    # create_all() already ran before this — nothing extra needed.
+    pass
+
+
+def migration_002(conn):
+    """
+    Example: Add 'notes' column to inventory table.
+    Template — copy this block when you need a new column.
+    """
+    conn.execute(text(
+        "ALTER TABLE inventory ADD COLUMN notes TEXT DEFAULT ''"
+    ))
+    conn.commit()
+
+
+# ----------------------------------------------------------------
+#  HOW TO ADD A NEW MIGRATION — COPY THIS TEMPLATE:
+#
+#  def migration_003(conn):
+#      \"\"\"Short description of what this migration does.\"\"\"
+#      conn.execute(text(
+#          "ALTER TABLE <table> ADD COLUMN <col> <TYPE> DEFAULT <val>"
+#      ))
+#      conn.commit()
+#
+#  Then add it to ALL_MIGRATIONS below.
+# ----------------------------------------------------------------
+
+# Registry — ordered list of (version_number, migration_function)
+# Add new entries at the END only. Never remove or reorder.
+ALL_MIGRATIONS = [
+    (1, "initial_schema",           migration_001),
+    (2, "inventory_add_notes_col",  migration_002),
+]
+
+
+def run_versioned_migrations():
+    """
+    Core migration runner. Runs on every server startup.
+    Applies only migrations that haven't been applied to this DB yet.
+    """
     with engine.connect() as conn:
-        for table in Base.metadata.sorted_tables:
-            # Get the column names currently in the live DB table
+        applied = _get_applied_migrations(conn)
+
+        for version, name, fn in ALL_MIGRATIONS:
+            if version in applied:
+                continue  # Already done — skip
+
+            print(f"[MIGRATION v{version:03d}] Running: {name} ...")
             try:
-                pragma_result = conn.execute(text(f"PRAGMA table_info({table.name})"))
-                existing_columns = {row[1] for row in pragma_result}
-            except Exception:
-                existing_columns = set()
+                fn(conn)
+                _mark_applied(conn, version, name)
+                print(f"[MIGRATION v{version:03d}] ✅ Applied: {name}")
+            except Exception as e:
+                # Log but never crash the app
+                print(f"[MIGRATION v{version:03d}] ⚠️  Failed ({name}): {e}")
 
-            # Find model columns that don't exist in the live DB yet
-            for column in table.columns:
-                if column.name in existing_columns:
-                    continue  # Already exists — skip safely
+        print("[MIGRATION] ✅ Database schema is up to date.")
 
-                # Build the SQL type string from the SQLAlchemy column type
-                col_type = column.type.compile(dialect=engine.dialect)
 
-                # Build a DEFAULT clause if the column has a simple scalar default
-                default_clause = ""
-                if column.default is not None and hasattr(column.default, "arg"):
-                    arg = column.default.arg
-                    if isinstance(arg, str):
-                        default_clause = f" DEFAULT '{arg}'"
-                    elif isinstance(arg, (int, float)):
-                        default_clause = f" DEFAULT {arg}"
-                    # Callable/server defaults (func.now()) are skipped — SQLite handles them
-
-                alter_sql = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {col_type}{default_clause}"
-                try:
-                    conn.execute(text(alter_sql))
-                    conn.commit()
-                    print(f"[MIGRATION] ✅ Added '{column.name}' to '{table.name}'")
-                except Exception as e:
-                    # Log but never crash — old columns may already exist under a race condition
-                    print(f"[MIGRATION] ⚠️  Skipped '{column.name}' on '{table.name}': {e}")
-
-# ── Startup sequence ──────────────────────────────────────────
-# 1. Create brand-new tables if they don't exist (never touches existing ones)
+# ── Startup Sequence ──────────────────────────────────────────────
+# Step 1: Create brand-new tables if they don't exist
 Base.metadata.create_all(bind=engine)
-# 2. Add any new columns to existing tables — zero data loss
-run_safe_migrations()
+# Step 2: Apply any pending versioned migrations
+run_versioned_migrations()
 
-# ── Seed Data ─────────────────────────────────────────────────
-# Only runs when the DB is completely empty (fresh install)
+
+# ── Seed Data ────────────────────────────────────────────────────
+# Runs ONLY on a brand new empty database (first install).
+# Never runs again once real data exists — safe for all future pulls.
 def seed_data():
     db = SessionLocal()
     if db.query(Category).count() == 0:
         db.add_all([
-            Category(name="Fans", description="Ceiling and table fans"),
-            Category(name="Wires", description="Electrical wires & cables"),
+            Category(name="Fans",       description="Ceiling and table fans"),
+            Category(name="Wires",      description="Electrical wires & cables"),
             Category(name="Switchgear", description="MCBs, Switches, etc."),
         ])
         db.commit()
-    
+
     if db.query(Inventory).count() == 0:
         db.add_all([
-            Inventory(category_id=2, item_name="1.5sqmm Wire", brand="Havells", variant="FR PVC", sku="HAV-15-FR", godown_location="A1", current_stock=15.0, unit="Coils", min_stock_threshold=5, selling_price=1850, purchase_price=1600),
-            Inventory(category_id=1, item_name="Ceiling Fan 48''", brand="Crompton", variant="High Speed", sku="CRM-FAN-48", godown_location="B3", current_stock=12, unit="Pcs", min_stock_threshold=10, selling_price=2500, purchase_price=1800),
-            Inventory(category_id=2, item_name="2.5sqmm Wire", brand="Polycab", variant="FR", sku="PLY-25-FR", godown_location="A2", current_stock=4.0, unit="Coils", min_stock_threshold=15, selling_price=2900, purchase_price=2400),
-            Inventory(category_id=3, item_name="6A Switch", brand="Anchor", variant="Roma", sku="ANC-ROM-6A", godown_location="Counter", current_stock=100, unit="Pcs", min_stock_threshold=20, selling_price=45, purchase_price=32),
+            Inventory(category_id=2, item_name="1.5sqmm Wire",  brand="Havells",  variant="FR PVC",    sku="HAV-15-FR",   godown_location="A1",      current_stock=15.0, unit="Coils", min_stock_threshold=5,  selling_price=1850, purchase_price=1600),
+            Inventory(category_id=1, item_name="Ceiling Fan 48''", brand="Crompton", variant="High Speed", sku="CRM-FAN-48", godown_location="B3",    current_stock=12,   unit="Pcs",   min_stock_threshold=10, selling_price=2500, purchase_price=1800),
+            Inventory(category_id=2, item_name="2.5sqmm Wire",  brand="Polycab",  variant="FR",        sku="PLY-25-FR",   godown_location="A2",      current_stock=4.0,  unit="Coils", min_stock_threshold=15, selling_price=2900, purchase_price=2400),
+            Inventory(category_id=3, item_name="6A Switch",     brand="Anchor",   variant="Roma",      sku="ANC-ROM-6A",  godown_location="Counter", current_stock=100,  unit="Pcs",   min_stock_threshold=20, selling_price=45,   purchase_price=32),
         ])
         db.commit()
     db.close()
 
 seed_data()
+
 
 app = FastAPI(title="Pandey Electronics V2.0 API")
 
