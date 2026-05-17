@@ -17,7 +17,8 @@ Write-Host "`n[1/4] Checking System Dependencies..." -ForegroundColor Yellow
 if (Get-Command node -ErrorAction SilentlyContinue) {
     $nodeVersion = node -v
     Write-Host "[OK] Node.js is installed ($nodeVersion)" -ForegroundColor Green
-} else {
+}
+else {
     Write-Host "[ERROR] Node.js is not installed! Please install Node.js from https://nodejs.org" -ForegroundColor Red
     Write-Host "Press any key to exit..."
     $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
@@ -28,7 +29,8 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 if (Get-Command python -ErrorAction SilentlyContinue) {
     $pythonVersion = python --version
     Write-Host "[OK] Python is installed ($pythonVersion)" -ForegroundColor Green
-} else {
+}
+else {
     Write-Host "[ERROR] Python is not installed! Please install Python 3 from https://www.python.org" -ForegroundColor Red
     Write-Host "Press any key to exit..."
     $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
