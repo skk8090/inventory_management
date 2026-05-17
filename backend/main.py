@@ -2,8 +2,8 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, Date, DateTime, Float
-from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, Date, DateTime, Float, text
+from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 from pydantic import BaseModel
 from typing import List, Optional
@@ -11,16 +11,20 @@ from datetime import date
 import os
 
 # Database Setup
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./inventory.db") # Fallback for local dev
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./inventory.db")
 
 engine = create_engine(
-    DATABASE_URL, 
+    DATABASE_URL,
     connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# Models
+# ============================================================
+# MODELS — Add new Column() entries here freely.
+# The migration system below will auto-add them to the live DB.
+# ============================================================
+
 class Category(Base):
     __tablename__ = "categories"
     id = Column(Integer, primary_key=True, index=True)
@@ -37,7 +41,7 @@ class Inventory(Base):
     sku = Column(String(100), unique=True, nullable=False)
     godown_location = Column(String(255))
     current_stock = Column(Float, default=0.0, nullable=False)
-    unit = Column(String(20), default="Pcs") # Pcs, Meters, Coils, Kg
+    unit = Column(String(20), default="Pcs")
     min_stock_threshold = Column(Float, default=5.0, nullable=False)
     selling_price = Column(Float, default=0.0)
     purchase_price = Column(Float, default=0.0)
@@ -51,7 +55,7 @@ class SalesHistory(Base):
     quantity_sold = Column(Float, nullable=False)
     revenue = Column(Float, default=0.0)
     cost_at_sale = Column(Float, default=0.0)
-    payment_mode = Column(String(20), default="Cash") # UPI, Cash, Credit
+    payment_mode = Column(String(20), default="Cash")
     sale_date = Column(Date, default=func.current_date())
     created_at = Column(DateTime, default=func.now())
 
@@ -64,13 +68,70 @@ class PurchaseOrder(Base):
     order_date = Column(Date, default=func.current_date())
     expected_delivery_date = Column(Date)
     actual_delivery_date = Column(Date, nullable=True)
-    status = Column(String(20), default="Pending") # Pending, Received
+    status = Column(String(20), default="Pending")
     remarks = Column(String)
 
-# Create tables
-Base.metadata.create_all(bind=engine)
+# ============================================================
+# SAFE AUTO-MIGRATION SYSTEM
+# ============================================================
+# How it works:
+#   - Runs automatically on every server startup (uvicorn reload)
+#   - Reads the live DB and compares columns against the models above
+#   - Runs ALTER TABLE only for columns that are genuinely missing
+#   - NEVER drops, renames, or modifies existing columns or data
+#
+# Developer workflow:
+#   1. Add a new Column(...) to any model above
+#   2. git push to GitHub
+#   3. Friend does git pull and restarts start.ps1
+#   4. Migration runs silently — new column added, all data preserved
+# ============================================================
 
-# Seed Data (Indian Context)
+def run_safe_migrations():
+    with engine.connect() as conn:
+        for table in Base.metadata.sorted_tables:
+            # Get the column names currently in the live DB table
+            try:
+                pragma_result = conn.execute(text(f"PRAGMA table_info({table.name})"))
+                existing_columns = {row[1] for row in pragma_result}
+            except Exception:
+                existing_columns = set()
+
+            # Find model columns that don't exist in the live DB yet
+            for column in table.columns:
+                if column.name in existing_columns:
+                    continue  # Already exists — skip safely
+
+                # Build the SQL type string from the SQLAlchemy column type
+                col_type = column.type.compile(dialect=engine.dialect)
+
+                # Build a DEFAULT clause if the column has a simple scalar default
+                default_clause = ""
+                if column.default is not None and hasattr(column.default, "arg"):
+                    arg = column.default.arg
+                    if isinstance(arg, str):
+                        default_clause = f" DEFAULT '{arg}'"
+                    elif isinstance(arg, (int, float)):
+                        default_clause = f" DEFAULT {arg}"
+                    # Callable/server defaults (func.now()) are skipped — SQLite handles them
+
+                alter_sql = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {col_type}{default_clause}"
+                try:
+                    conn.execute(text(alter_sql))
+                    conn.commit()
+                    print(f"[MIGRATION] ✅ Added '{column.name}' to '{table.name}'")
+                except Exception as e:
+                    # Log but never crash — old columns may already exist under a race condition
+                    print(f"[MIGRATION] ⚠️  Skipped '{column.name}' on '{table.name}': {e}")
+
+# ── Startup sequence ──────────────────────────────────────────
+# 1. Create brand-new tables if they don't exist (never touches existing ones)
+Base.metadata.create_all(bind=engine)
+# 2. Add any new columns to existing tables — zero data loss
+run_safe_migrations()
+
+# ── Seed Data ─────────────────────────────────────────────────
+# Only runs when the DB is completely empty (fresh install)
 def seed_data():
     db = SessionLocal()
     if db.query(Category).count() == 0:
